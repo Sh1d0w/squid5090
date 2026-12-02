@@ -46,6 +46,8 @@ pub const ServerConfig = struct {
     context_tokens_max: u32 = 65536,
     raw_thinking: bool = false,
     keep_history_thinking: bool = false,
+    /// Expose POST /v1/debug/render (prompt token ids without generating). Off in production.
+    debug_endpoints: bool = false,
     vision_enabled: bool = false,
     image_max_tokens: u32 = constants.vision_max_tokens_default,
     max_images: u32 = constants.vision_max_images_default,
@@ -655,7 +657,12 @@ fn handle_connection(
     }
 
     if (std.mem.eql(u8, req.method, "POST") and (std.mem.eql(u8, req.path, "/v1/chat/completions") or std.mem.eql(u8, req.path, "/chat/completions"))) {
-        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state);
+        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state, false);
+        return;
+    }
+
+    if (config.debug_endpoints and std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/debug/render")) {
+        handle_chat_completions(fd, req.body, engine, tokenizer, config, buffers, prng_state, true);
         return;
     }
 
@@ -675,6 +682,7 @@ fn handle_chat_completions(
     config: *const ServerConfig,
     buffers: *ServerBuffers,
     prng_state: *u64,
+    render_only: bool,
 ) void {
     // Iterative single-pass JSON request extractor (zero DOM allocation!)
     var pos: usize = 0;
@@ -843,6 +851,10 @@ fn handle_chat_completions(
     const prompt_images: []const engine_mod.PromptImage = prompt_imgs_buf[0..decoded_count];
     const system_prefix_tokens: u32 = enc_res.system_prefix_tokens;
     const prompt_len: usize = enc_res.prompt_len;
+    if (render_only) {
+        send_debug_render(fd, tokenizer, buffers, prompt_len, system_prefix_tokens);
+        return;
+    }
     if (prompt_len == 0 or prompt_len >= config.context_tokens_max) {
         send_error_json(fd, 400, "Prompt empty or exceeds max_context", "invalid_request_error", buffers.response_buf);
         return;
@@ -1462,6 +1474,39 @@ const ChatEncodeResult = struct {
     overflow: bool = false,
     img_error: []const u8 = "",
 };
+
+/// Debug-only (--debug-endpoints): reply with the exact prompt token ids the chat template
+/// produced for a request, plus their decoded text. Never touches the engine or KV cache.
+fn send_debug_render(
+    fd: i32,
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    buffers: *ServerBuffers,
+    prompt_len: usize,
+    system_prefix_tokens: u32,
+) void {
+    const tokens = buffers.prompt_tokens[0..prompt_len];
+    var bw = tiger.ByteWriter.init(buffers.response_buf);
+    var ok: bool = bw.try_append_fmt("{{\"prompt_tokens\":{d},\"system_prefix_tokens\":{d},\"tokens\":[", .{ prompt_len, system_prefix_tokens });
+    for (tokens, 0..) |tid, i| {
+        if (!ok) break;
+        if (i > 0) ok = bw.try_append_byte(',');
+        ok = ok and bw.try_append_fmt("{d}", .{tid});
+    }
+    ok = ok and bw.try_append_slice("],\"text\":");
+    // Decode into scratch_str_buf (the encoder is done with it), then JSON-escape.
+    var tw = tiger.ByteWriter.init(buffers.scratch_str_buf);
+    for (tokens) |tid| {
+        if (!ok) break;
+        ok = tw.try_append_slice(tokenizer.decode_token_bytes(tid, false));
+    }
+    ok = ok and bw.try_append_json_escaped(tw.slice());
+    ok = ok and bw.try_append_byte('}');
+    if (!ok) {
+        send_error_json(fd, 500, "Debug render response exceeds static buffer", "server_error", buffers.response_buf);
+        return;
+    }
+    send_json_response(fd, 200, bw.slice());
+}
 
 fn json_array_has_items(arr: []const u8) bool {
     if (arr.len < 2 or arr[0] != '[') return false;

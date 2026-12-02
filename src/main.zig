@@ -59,6 +59,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var raw_prompt: bool = false;
     var raw_thinking: bool = false;
     var keep_history_thinking: bool = false;
+    var debug_endpoints: bool = false;
     var has_tokens_arg: bool = false;
 
     var arg_i: usize = 3;
@@ -171,6 +172,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             raw_thinking = true;
         } else if (std.mem.eql(u8, arg, "--keep-history-thinking")) {
             keep_history_thinking = true;
+        } else if (std.mem.eql(u8, arg, "--debug-endpoints")) {
+            debug_endpoints = true;
         }
     }
 
@@ -319,6 +322,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .context_tokens_max = ctx,
             .raw_thinking = raw_thinking,
             .keep_history_thinking = keep_history_thinking,
+            .debug_endpoints = debug_endpoints,
             .vision_enabled = (model_weights.vision.loaded != 0),
             .image_max_tokens = image_max_tokens,
             .max_images = max_images,
@@ -700,7 +704,7 @@ fn print_usage() void {
     tiger.write_fd_all(2,
         "squid5090 — TigerStyle Zig + Blackwell CUDA Inference Engine & OpenAI Server for Inkling-2-Mini\n\n" ++
             "Usage:\n" ++
-            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode fp8|nvfp4|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--loopcd-omega 0.0] [--loopcd-ref 1|2] [--keep-history-thinking] [--no-vision] [--image-max-tokens 4096] [--max-images 16] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n" ++
+            "  squid5090 serve    <model_dir> [--host 0.0.0.0] [--port 8000] [--mode fp8|nvfp4|exact] [--kv auto|bf16|fp8|q4] [--ctx 65536] [--mtp 7] [--spec-threshold 0.80] [--temp 1.0] [--top-p 0.95] [--top-k 0] [--loopcd-omega 0.0] [--loopcd-ref 1|2] [--keep-history-thinking] [--debug-endpoints] [--no-vision] [--image-max-tokens 4096] [--max-images 16] [--ablation PATH] [--model-name inkling-2-mini] [--effort none] [--api-key KEY]\n" ++
             "  squid5090 generate <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV | --tokens-file PATH) [--mode exact] [--kv auto] [--mtp 0] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--top-k 0] [--seed N] [--loopcd-omega 0.0] [--loopcd-ref 1|2] [--ablation PATH] [--max-tokens 128] [--ctx 8192]\n" ++
             "  squid5090 bench    <model_dir> (--prompt TEXT | --prompt-file PATH | --tokens CSV) [--mode exact] [--kv auto] [--mtp 0] [--spec-threshold 0.80] [--temp 0.0] [--top-p 0.95] [--loopcd-omega 0.0] [--loopcd-ref 1|2] [--ablation PATH] [--max-tokens 128] [--runs 6] [--ctx 8192]\n" ++
             "  squid5090 longctx  <model_dir> [--mode exact|fp8|nvfp4] [--kv fp8|q4|bf16] [--ctx 1048576]\n" ++
