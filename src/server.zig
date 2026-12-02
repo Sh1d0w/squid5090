@@ -1683,6 +1683,8 @@ fn render_tool_call_json(
 /// for every request the template accepts. Server-controlled markers are encoded with
 /// `parse_special=true`; all untrusted message/tool text with `parse_special=false`, so text that
 /// spells a control token can never become one (the only deliberate difference from the reference).
+/// Known tokenizer limit (pre-existing): a single pre-token longer than 64 KiB (an unbroken run of
+/// letters/CJK) is BPE-merged in chunks and can differ from HF by a token or two at chunk boundaries.
 /// Lenient where the template would raise: `developer` = system, unknown roles = user, numeric-string
 /// efforts, unknown content-part types with text, tool-call arguments that aren't a JSON object.
 /// Every buffer or loop limit fails the request (413/400) instead of silently dropping text.
