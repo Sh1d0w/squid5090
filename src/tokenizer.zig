@@ -106,6 +106,9 @@ pub const Tokenizer = struct {
     vocab_count: u32 = 0,
     merge_count: u32 = 0,
     max_token_id: u32 = 0,
+    /// tokenizer.json `model.ignore_merges` (HF BPE): a pre-token that is itself a vocab entry is
+    /// emitted as that single token without running merges. Inkling-2-Mini sets it.
+    ignore_merges: bool = false,
 
     // Cached Inkling-2-Mini special control token IDs
     id_message_model: i32 = 200001,
@@ -281,6 +284,9 @@ pub const Tokenizer = struct {
                         }
                     } else if (std.mem.eql(u8, mk, "merges") and pos < data.len and data[pos] == '[') {
                         merges_offset = pos;
+                        skip_json_value(data, &pos);
+                    } else if (std.mem.eql(u8, mk, "ignore_merges")) {
+                        self.ignore_merges = pos + 4 <= data.len and std.mem.eql(u8, data[pos .. pos + 4], "true");
                         skip_json_value(data, &pos);
                     } else {
                         skip_json_value(data, &pos);
@@ -629,6 +635,14 @@ pub const Tokenizer = struct {
             out_len.* += 1;
             return;
         }
+        if (self.ignore_merges) {
+            const whole = self.lookup_vocab(piece);
+            if (whole >= 0 and self.id_to_slice[@intCast(whole)].is_special == 0) {
+                output_ids[out_len.*] = whole;
+                out_len.* += 1;
+                return;
+            }
+        }
         if (piece.len > scratch.bpe_ids.len) {
             var off: usize = 0;
             while (off < piece.len and out_len.* < output_ids.len) {
@@ -644,8 +658,7 @@ pub const Tokenizer = struct {
             }
             return;
         }
-        // Fast path: check if entire piece is directly in vocab (Wait: BPE merges can differ from direct lookup
-        // only if an intermediate merge didn't exist; in o200k_base we run exact merge loop for 100% parity!)
+        // Exact merge loop (the whole-piece vocab shortcut above applies only with ignore_merges, as in HF).
         var ids_len: usize = piece.len;
         for (piece, 0..) |byte, idx| {
             scratch.bpe_ids[idx] = self.byte_to_id[byte];
