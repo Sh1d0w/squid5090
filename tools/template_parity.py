@@ -216,6 +216,12 @@ def synthetic():
         "parameters": {"type": "object", "properties": {("k" * 300): {"type": "string"}}}}}],
         "messages": [u, {"role": "assistant", "content": "", "tool_calls": [tc(long_id, long_name, '{"k":"v"}')]},
                      {"role": "tool", "tool_call_id": long_id, "content": "done"}]}
+    # plain-text tokenizer regressions (e.g. tokenizer.json `ignore_merges`: "kwargs" is one token)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for rel in ("inkling_ref.py", "kld_corpus.txt", "../src/engine.zig"):
+        path = os.path.join(here, rel)
+        if os.path.exists(path):
+            C[f"corpus_{os.path.basename(rel)}"] = {"messages": [{"role": "user", "content": open(path, encoding="utf-8").read()}]}
     return C
 
 

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const tiger = @import("tiger.zig");
+const json_canon = @import("json_canon.zig");
 
 pub const vocab_id_capacity: u32 = 204_800;
 pub const vocab_hash_slots: u32 = 524_288; // 2^19 -> ~38% load factor for 200k vocab
@@ -481,41 +482,41 @@ pub const Tokenizer = struct {
         writer.append_slice("<|end_message|>");
     }
 
+    /// Thinking-effort level as the official chat template computes it: a named preset (trimmed)
+    /// or a number in [0, 0.99]. Numeric strings are accepted too (the template would raise).
+    /// Returns null for an unknown name or an out-of-range number (the template raises there).
+    pub fn effort_value(effort: []const u8) ?f64 {
+        const key = std.mem.trim(u8, effort, " \t\r\n");
+        const presets = [_]struct { name: []const u8, v: f64 }{
+            .{ .name = "none", .v = 0.0 },  .{ .name = "minimal", .v = 0.1 }, .{ .name = "low", .v = 0.2 },
+            .{ .name = "medium", .v = 0.7 }, .{ .name = "high", .v = 0.9 },   .{ .name = "xhigh", .v = 0.99 },
+            .{ .name = "max", .v = 0.99 },
+        };
+        for (presets) |pr| {
+            if (std.mem.eql(u8, key, pr.name)) return pr.v;
+        }
+        const v = std.fmt.parseFloat(f64, key) catch return null;
+        if (!std.math.isFinite(v) or v < 0.0 or v > 0.99) return null;
+        return v;
+    }
+
+    /// `<|message_system|><|content_text|>Thinking effort level: N<|end_message|>` with N printed
+    /// like the template: "0" for zero, else Python's str(float) (0.2, 0.7, 0.99, 0.123456789, 1e-05).
+    /// An invalid effort (callers that don't validate, e.g. the CLI) is clamped into [0, 0.99].
     pub fn try_emit_thinking_effort(writer: *tiger.ByteWriter, effort: []const u8) bool {
         var num: f64 = 0.0;
-        if (effort.len > 0) {
-            if (std.mem.eql(u8, effort, "none")) {
-                num = 0.0;
-            } else if (std.mem.eql(u8, effort, "minimal")) {
-                num = 0.1;
-            } else if (std.mem.eql(u8, effort, "low")) {
-                num = 0.2;
-            } else if (std.mem.eql(u8, effort, "medium")) {
-                num = 0.7;
-            } else if (std.mem.eql(u8, effort, "high")) {
-                num = 0.9;
-            } else if (std.mem.eql(u8, effort, "xhigh") or std.mem.eql(u8, effort, "max")) {
-                num = 0.99;
-            } else {
-                const parsed = std.fmt.parseFloat(f64, effort) catch 0.0;
-                num = if (std.math.isFinite(parsed)) parsed else 0.0;
-            }
+        if (effort_value(effort)) |v| {
+            num = v;
+        } else {
+            const parsed = std.fmt.parseFloat(f64, std.mem.trim(u8, effort, " \t\r\n")) catch 0.0;
+            num = if (std.math.isFinite(parsed)) std.math.clamp(parsed, 0.0, 0.99) else 0.0;
         }
-        if (!std.math.isFinite(num) or num < 0.0) num = 0.0;
-        if (num > 0.99) num = 0.99;
         if (!writer.try_append_slice("<|message_system|><|content_text|>Thinking effort level: ")) return false;
         if (num == 0.0) {
             if (!writer.try_append_slice("0")) return false;
         } else {
-            // Trim trailing zeros to match C++ `%.6g` formatting
-            var tmp: [32]u8 = undefined;
-            const formatted = std.fmt.bufPrint(&tmp, "{d:.6}", .{num}) catch "0";
-            var end: usize = formatted.len;
-            if (std.mem.indexOfScalar(u8, formatted, '.') != null) {
-                while (end > 1 and formatted[end - 1] == '0') end -= 1;
-                if (end > 1 and formatted[end - 1] == '.') end -= 1;
-            }
-            if (!writer.try_append_slice(formatted[0..end])) return false;
+            var tmp: [40]u8 = undefined;
+            if (!writer.try_append_slice(json_canon.format_python_float(num, &tmp))) return false;
         }
         return writer.try_append_slice("<|end_message|>");
     }

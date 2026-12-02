@@ -9,6 +9,7 @@ const cuda = @import("cuda.zig");
 const engine_mod = @import("engine.zig");
 const tiger = @import("tiger.zig");
 const tokenizer_mod = @import("tokenizer.zig");
+const json_canon = @import("json_canon.zig");
 
 const request_buffer_bytes: usize = 32 * 1024 * 1024;
 const prompt_render_bytes: usize = 32 * 1024 * 1024;
@@ -21,6 +22,9 @@ const prompt_tokens_max: usize = 1_048_576;
 const stop_sequences_max: usize = 8;
 const stop_sequence_max_bytes: usize = 64;
 const tool_calls_max: usize = 16;
+// Canonical-JSON workspace for tool declarations / tool-call args (open objects' members + keys).
+const canon_members_max: usize = 262144;
+const canon_key_bytes: usize = 8 * 1024 * 1024;
 
 var g_stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var g_listen_fd: std.atomic.Value(i32) = std.atomic.Value(i32).init(-1);
@@ -45,7 +49,9 @@ pub const ServerConfig = struct {
     default_loopcd_ref: i32 = 1,
     context_tokens_max: u32 = 65536,
     raw_thinking: bool = false,
-    keep_history_thinking: bool = false,
+    /// Drop prior turns' reasoning_content from the prompt. Off by default: the official chat
+    /// template renders it for every assistant message (--drop-history-thinking turns this on).
+    drop_history_thinking: bool = false,
     /// Expose POST /v1/debug/render (prompt token ids without generating). Off in production.
     debug_endpoints: bool = false,
     vision_enabled: bool = false,
@@ -117,29 +123,31 @@ const ToolCallIdMap = struct {
         }
     }
 
-    fn insert(self: *ToolCallIdMap, id_unescaped: []const u8, id_raw: []const u8, name_raw: []const u8) void {
-        if (id_unescaped.len == 0 or name_raw.len == 0) return;
+    /// Returns false when the table can't take the id (too many tool calls): callers fail loudly.
+    fn insert(self: *ToolCallIdMap, id_unescaped: []const u8, id_raw: []const u8, name_raw: []const u8) bool {
+        if (id_unescaped.len == 0 or name_raw.len == 0) return true;
         const h = tiger.hash_bytes_u64(id_unescaped);
         var slot: usize = @intCast(h & mask);
         var probe: usize = 0;
-        var tmp_buf: [128]u8 = undefined;
+        var tmp_buf: [4096]u8 = undefined;
         while (probe < 64) : (probe += 1) {
             const e = &self.entries[slot];
             if (e.gen != self.gen) {
                 e.* = .{ .gen = self.gen, .hash = h, .id_raw = id_raw, .name_raw = name_raw };
-                return;
+                return true;
             }
             if (e.hash == h) {
                 var p: usize = 0;
                 if (tokenizer_mod.parse_json_string(e.id_raw, &p, &tmp_buf)) |existing_id| {
                     if (std.mem.eql(u8, existing_id, id_unescaped)) {
                         e.name_raw = name_raw;
-                        return;
+                        return true;
                     }
                 }
             }
             slot = (slot + 1) & mask;
         }
+        return false;
     }
 
     fn lookup(self: *const ToolCallIdMap, target_id: []const u8, out_buf: []u8) ?[]const u8 {
@@ -147,7 +155,7 @@ const ToolCallIdMap = struct {
         const h = tiger.hash_bytes_u64(target_id);
         var slot: usize = @intCast(h & mask);
         var probe: usize = 0;
-        var tmp_buf: [128]u8 = undefined;
+        var tmp_buf: [4096]u8 = undefined;
         while (probe < 64) : (probe += 1) {
             const e = self.entries[slot];
             if (e.gen != self.gen) return null;
@@ -180,6 +188,7 @@ const ServerBuffers = struct {
     prompt_tokens: []i32,
     tool_id_map: ToolCallIdMap,
     tok_scratch: tokenizer_mod.TokenizerScratch,
+    canon_ws: json_canon.Workspace,
 
     fn init() ServerBuffers {
         return .{
@@ -195,6 +204,7 @@ const ServerBuffers = struct {
             .prompt_tokens = tiger.alloc_host_zeroed(i32, prompt_tokens_max),
             .tool_id_map = ToolCallIdMap.init(),
             .tok_scratch = tokenizer_mod.TokenizerScratch.init(),
+            .canon_ws = json_canon.Workspace.init(canon_members_max, canon_key_bytes),
         };
     }
 
@@ -211,6 +221,7 @@ const ServerBuffers = struct {
         tiger.free_host_slice(i32, self.prompt_tokens);
         self.tool_id_map.deinit();
         self.tok_scratch.deinit();
+        self.canon_ws.deinit();
     }
 };
 
@@ -398,6 +409,10 @@ pub fn run_openai_server(
 ) u8 {
     tiger.assert(config.port > 0);
     tiger.assert(config.context_tokens_max >= 64);
+    if (tokenizer_mod.Tokenizer.effort_value(config.default_effort) == null) {
+        tiger.print_stderr("[server] Invalid --effort '{s}': use none|minimal|low|medium|high|xhigh|max or a number in [0, 0.99]\n", .{config.default_effort});
+        return 1;
+    }
 
     _ = tiger.signal(tiger.SIGPIPE, tiger.SIG_IGN);
     _ = tiger.signal(tiger.SIGINT, handle_signal);
@@ -800,6 +815,10 @@ fn handle_chat_completions(
         send_error_json(fd, 400, "'messages' must be a non-empty array", "invalid_request_error", buffers.response_buf);
         return;
     }
+    if (tokenizer_mod.Tokenizer.effort_value(effort) == null) {
+        send_error_json(fd, 400, "reasoning_effort must be none|minimal|low|medium|high|xhigh|max or a number in [0.0, 0.99]", "invalid_request_error", buffers.response_buf);
+        return;
+    }
     if (max_tokens < 1) max_tokens = 1;
     if (!std.math.isFinite(req_temp) or req_temp < 0.0) req_temp = 0.0;
     if (!std.math.isFinite(req_top_p) or req_top_p <= 0.0 or req_top_p > 1.0) req_top_p = 1.0;
@@ -830,8 +849,8 @@ fn handle_chat_completions(
         &decoded_pos,
         &decoded_count,
     );
-    if (enc_res.img_error.len > 0) {
-        send_error_json(fd, 400, enc_res.img_error, "invalid_request_error", buffers.response_buf);
+    if (enc_res.err) |e| {
+        send_error_json(fd, e.status, e.msg, "invalid_request_error", buffers.response_buf);
         return;
     }
     if (enc_res.overflow) {
@@ -1472,7 +1491,7 @@ const ChatEncodeResult = struct {
     prompt_len: usize = 0,
     system_prefix_tokens: u32 = 0,
     overflow: bool = false,
-    img_error: []const u8 = "",
+    err: ?EncodeError = null,
 };
 
 /// Debug-only (--debug-endpoints): reply with the exact prompt token ids the chat template
@@ -1534,9 +1553,139 @@ fn append_encoded_segment(
     if (out_len.* >= cap) overflow.* = true;
 }
 
+const EncodeError = struct {
+    status: u16,
+    msg: []const u8,
+};
+
+fn bad_request(msg: []const u8) EncodeError {
+    return .{ .status = 400, .msg = msg };
+}
+
+const too_large: EncodeError = .{ .status = 413, .msg = "Rendered prompt exceeds static buffer or max_context" };
+
+fn canon_error(e: json_canon.Error, what_invalid: []const u8) EncodeError {
+    return switch (e) {
+        error.InvalidJson => bad_request(what_invalid),
+        error.TooDeep => bad_request("JSON in tools or tool-call arguments is nested deeper than 128 levels"),
+        error.TooManyMembers => bad_request("A JSON object in tools or tool-call arguments has more than 4096 keys"),
+        error.WorkspaceFull, error.OutputFull => too_large,
+    };
+}
+
+const StringField = union(enum) {
+    absent, // missing, null or not a string
+    value: []const u8,
+    too_long, // longer than the caller's buffer (or a malformed string): never truncate silently
+};
+
+fn get_string_field(obj: []const u8, key: []const u8, buf: []u8) StringField {
+    const raw = extract_raw_field(obj, key) orelse return .absent;
+    var p: usize = 0;
+    tokenizer_mod.skip_ws(raw, &p);
+    if (p >= raw.len or raw[p] != '"') return .absent;
+    if (tokenizer_mod.parse_json_string(raw, &p, buf)) |s| return .{ .value = s };
+    return .too_long;
+}
+
+/// `<|message_system|>tool_declare<|content_xml|>` payload: the template's
+/// `specs | tojson(sort_keys=true, separators=(",", ":"))` over {description, name, parameters, type}.
+fn render_tool_declarations(tools_json: []const u8, ws: *json_canon.Workspace, rw: *tiger.ByteWriter) ?EncodeError {
+    if (!rw.try_append_byte('[')) return too_large;
+    var tp: usize = 1;
+    var emitted: usize = 0;
+    while (true) {
+        tokenizer_mod.skip_ws(tools_json, &tp);
+        if (tp >= tools_json.len) return bad_request("Malformed 'tools' array");
+        if (tools_json[tp] == ']') break;
+        const t_start = tp;
+        tokenizer_mod.skip_json_value(tools_json, &tp);
+        if (tp == t_start) return bad_request("Malformed 'tools' array");
+        const tool_obj = tools_json[t_start..tp];
+        if (tool_obj[0] != '{') return bad_request("Each 'tools' entry must be an object");
+        var fn_obj: []const u8 = tool_obj;
+        if (extract_raw_field(tool_obj, "function")) |f| {
+            if (f.len > 0 and f[0] == '{') fn_obj = f;
+        }
+        if (emitted > 0 and !rw.try_append_byte(',')) return too_large;
+        if (!rw.try_append_slice("{\"description\":")) return too_large;
+        const desc = extract_raw_field(fn_obj, "description");
+        if (desc != null and json_canon.json_truthy(desc.?)) {
+            json_canon.write_value(ws, desc.?, rw, .recursive) catch |e| return canon_error(e, "Invalid JSON in a tool description");
+        } else if (!rw.try_append_slice("\"\"")) return too_large;
+        if (!rw.try_append_slice(",\"name\":")) return too_large;
+        const name = extract_raw_field(fn_obj, "name") orelse return bad_request("A 'tools' entry has no function.name");
+        json_canon.write_value(ws, name, rw, .recursive) catch |e| return canon_error(e, "Invalid JSON in a tool name");
+        if (!rw.try_append_slice(",\"parameters\":")) return too_large;
+        const params = extract_raw_field(fn_obj, "parameters");
+        if (params != null and json_canon.json_truthy(params.?)) {
+            json_canon.write_value(ws, params.?, rw, .recursive) catch |e| return canon_error(e, "Invalid JSON in tool parameters");
+        } else if (!rw.try_append_slice("{}")) return too_large;
+        if (!rw.try_append_slice(",\"type\":")) return too_large;
+        const ttype = extract_raw_field(tool_obj, "type");
+        if (ttype != null and json_canon.json_truthy(ttype.?)) {
+            json_canon.write_value(ws, ttype.?, rw, .recursive) catch |e| return canon_error(e, "Invalid JSON in a tool type");
+        } else if (!rw.try_append_slice("\"function\"")) return too_large;
+        if (!rw.try_append_byte('}')) return too_large;
+        emitted += 1;
+        tokenizer_mod.skip_ws(tools_json, &tp);
+        if (tp < tools_json.len and tools_json[tp] == ',') tp += 1;
+    }
+    if (!rw.try_append_byte(']')) return too_large;
+    return null;
+}
+
+/// `{"name":NAME,"args":{...}}` for a prior tool call. The template wants parsed arguments and prints
+/// them with top-level keys sorted (`dictsort`) and compact values in their own key order.
+/// OpenAI clients send arguments as a JSON string: it is parsed and canonicalised here. Arguments
+/// that are not a JSON object (the template raises there) are written as received rather than
+/// failing the request, so one malformed call in an agent's history can't brick the session.
+fn render_tool_call_json(
+    fname: []const u8,
+    fn_obj: []const u8,
+    scratch: []u8,
+    ws: *json_canon.Workspace,
+    tw: *tiger.ByteWriter,
+) ?EncodeError {
+    if (!tw.try_append_slice("{\"name\":")) return too_large;
+    if (!tw.try_append_json_escaped(fname)) return too_large;
+    if (!tw.try_append_slice(",\"args\":")) return too_large;
+    var args: []const u8 = "{}";
+    if (extract_raw_field(fn_obj, "arguments")) |raw| {
+        if (json_canon.json_truthy(raw)) {
+            if (raw[0] == '"') {
+                var p: usize = 0;
+                const s = tokenizer_mod.parse_json_string(raw, &p, scratch) orelse return bad_request("Malformed tool call arguments string");
+                const t = trim_ascii_ws(s);
+                if (t.len > 0) args = t;
+            } else {
+                args = raw;
+            }
+        }
+    }
+    const mark = tw.length;
+    const is_object = args.len > 0 and args[0] == '{';
+    if (is_object) {
+        if (json_canon.write_value(ws, args, tw, .top_level)) |_| {
+            return if (tw.try_append_byte('}')) null else too_large;
+        } else |e| switch (e) {
+            error.WorkspaceFull, error.OutputFull => return too_large,
+            else => tw.length = mark, // not valid JSON: fall back to the raw text below
+        }
+    }
+    if (!tw.try_append_slice(args)) return too_large;
+    if (!tw.try_append_byte('}')) return too_large;
+    return null;
+}
+
 /// Zero-allocation Inkling-2-Mini chat template encoder operating directly on JSON slices.
-/// Encodes server-controlled template markers with `parse_special=true` and all untrusted
-/// message/tool text with `parse_special=false`, blocking special-token spoofing attacks!
+/// Token-identical to the model's official chat_template.jinja (checked by tools/template_parity.py)
+/// for every request the template accepts. Server-controlled markers are encoded with
+/// `parse_special=true`; all untrusted message/tool text with `parse_special=false`, so text that
+/// spells a control token can never become one (the only deliberate difference from the reference).
+/// Lenient where the template would raise: `developer` = system, unknown roles = user, numeric-string
+/// efforts, unknown content-part types with text, tool-call arguments that aren't a JSON object.
+/// Every buffer or loop limit fails the request (413/400) instead of silently dropping text.
 fn encode_chat_template_zero_alloc(
     tokenizer: *const tokenizer_mod.Tokenizer,
     messages_json: []const u8,
@@ -1549,121 +1698,96 @@ fn encode_chat_template_zero_alloc(
     decoded_pos: []u32,
     decoded_count: *usize,
 ) ChatEncodeResult {
-    const keep_history_thinking: bool = config.keep_history_thinking;
+    const drop_history_thinking: bool = config.drop_history_thinking;
     var out_len: usize = 0;
     var overflow: bool = false;
-    var img_error: []const u8 = "";
     const scratch = buffers.scratch_str_buf;
+    const ws = &buffers.canon_ws;
     buffers.tool_id_map.clear();
 
-    if (json_array_has_items(tools_json)) {
+    if (tools_json.len > 0 and tools_json[0] == '[' and json_array_has_items(tools_json)) {
         append_encoded_segment(tokenizer, "<|message_system|>tool_declare<|content_xml|>", true, buffers, &out_len, &overflow);
         var rw = tiger.ByteWriter.init(buffers.render_buf);
-        var ok: bool = rw.try_append_byte('[');
-        var tp: usize = 1;
-        var t_iter: u32 = 0;
-        var emitted_tools: u32 = 0;
-        while (tp < tools_json.len and t_iter < 1024 and ok) : (t_iter += 1) {
-            tokenizer_mod.skip_ws(tools_json, &tp);
-            if (tp >= tools_json.len or tools_json[tp] == ']') break;
-            const t_start = tp;
-            tokenizer_mod.skip_json_value(tools_json, &tp);
-            const tool_obj = tools_json[t_start..tp];
-            if (tool_obj.len >= 2 and tool_obj[0] == '{') {
-                const fn_obj = extract_raw_field(tool_obj, "function") orelse tool_obj;
-                var type_buf: [64]u8 = undefined;
-                const ttype = extract_string_field(tool_obj, "type", &type_buf) orelse "function";
-                var tname_buf: [256]u8 = undefined;
-                const tname = extract_string_field(fn_obj, "name", &tname_buf) orelse "";
-                const tdesc = extract_string_field(fn_obj, "description", scratch) orelse "";
-                const tparams = extract_raw_field(fn_obj, "parameters") orelse "{}";
-
-                if (emitted_tools > 0) ok = ok and rw.try_append_byte(',');
-                ok = ok and rw.try_append_slice("{\"description\":");
-                ok = ok and rw.try_append_json_escaped(tdesc);
-                ok = ok and rw.try_append_slice(",\"name\":");
-                ok = ok and rw.try_append_json_escaped(tname);
-                ok = ok and rw.try_append_slice(",\"parameters\":");
-                ok = ok and rw.try_append_slice(tparams);
-                ok = ok and rw.try_append_slice(",\"type\":");
-                ok = ok and rw.try_append_json_escaped(ttype);
-                ok = ok and rw.try_append_byte('}');
-                emitted_tools += 1;
-            }
-            tokenizer_mod.skip_ws(tools_json, &tp);
-            if (tp < tools_json.len and tools_json[tp] == ',') tp += 1;
-        }
-        ok = ok and rw.try_append_byte(']');
-        if (!ok) {
-            overflow = true;
-        } else {
-            append_encoded_segment(tokenizer, rw.slice(), false, buffers, &out_len, &overflow);
-        }
+        if (render_tool_declarations(tools_json, ws, &rw)) |e| return .{ .err = e };
+        append_encoded_segment(tokenizer, rw.slice(), false, buffers, &out_len, &overflow);
         append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
     }
 
     var system_prefix_tokens: u32 = @intCast(@min(out_len, std.math.maxInt(u32)));
     var effort_emitted: bool = false;
-    var effort_render: [128]u8 = undefined;
+    var effort_render: [160]u8 = undefined;
     var pos: usize = 1; // skip '['
     var msg_iter: u32 = 0;
     while (pos < messages_json.len and msg_iter < 65536 and !overflow) : (msg_iter += 1) {
         tokenizer_mod.skip_ws(messages_json, &pos);
         if (pos >= messages_json.len or messages_json[pos] == ']') break;
-        if (messages_json[pos] != '{') {
-            tokenizer_mod.skip_json_value(messages_json, &pos);
-            tokenizer_mod.skip_ws(messages_json, &pos);
-            if (pos < messages_json.len and messages_json[pos] == ',') pos += 1;
-            continue;
-        }
+        if (messages_json[pos] != '{') return .{ .err = bad_request("Each 'messages' entry must be an object") };
         const obj_start = pos;
         tokenizer_mod.skip_json_value(messages_json, &pos);
         const msg_obj = messages_json[obj_start..pos];
 
         var role_buf: [32]u8 = undefined;
-        const role = extract_string_field(msg_obj, "role", &role_buf) orelse "user";
+        const role: []const u8 = switch (get_string_field(msg_obj, "role", &role_buf)) {
+            .value => |r| r,
+            .absent, .too_long => "user", // unknown roles render as user (the template raises)
+        };
         const is_sys: bool = std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer");
+        const is_assistant: bool = std.mem.eql(u8, role, "assistant");
+        const is_tool: bool = std.mem.eql(u8, role, "tool");
         if (!effort_emitted and !is_sys) {
             var ew = tiger.ByteWriter.init(&effort_render);
-            _ = tokenizer_mod.Tokenizer.try_emit_thinking_effort(&ew, effort);
+            if (!tokenizer_mod.Tokenizer.try_emit_thinking_effort(&ew, effort)) return .{ .err = too_large };
             append_encoded_segment(tokenizer, ew.slice(), true, buffers, &out_len, &overflow);
             effort_emitted = true;
             system_prefix_tokens = @intCast(@min(out_len, std.math.maxInt(u32)));
         }
 
-        const role_tok: []const u8 = if (std.mem.eql(u8, role, "user"))
-            "<|message_user|>"
-        else if (std.mem.eql(u8, role, "assistant"))
+        const role_tok: []const u8 = if (is_assistant)
             "<|message_model|>"
         else if (is_sys)
             "<|message_system|>"
-        else if (std.mem.eql(u8, role, "tool"))
+        else if (is_tool)
             "<|message_tool|>"
         else
             "<|message_user|>";
 
-        var name_buf: [128]u8 = undefined;
-        var resolved_name: ?[]const u8 = extract_string_field(msg_obj, "name", &name_buf);
-        if (std.mem.eql(u8, role, "tool") and (resolved_name == null or resolved_name.?.len == 0)) {
-            var tcid_buf: [128]u8 = undefined;
-            if (extract_string_field(msg_obj, "tool_call_id", &tcid_buf)) |tcid| {
-                resolved_name = buffers.tool_id_map.lookup(tcid, &name_buf);
+        // Header name: only tool messages (name, else the function name found via tool_call_id) and
+        // assistant messages (name) carry one.
+        var name_buf: [4096]u8 = undefined;
+        var header_name: ?[]const u8 = null;
+        if (is_tool or is_assistant) {
+            switch (get_string_field(msg_obj, "name", &name_buf)) {
+                .value => |v| if (v.len > 0) {
+                    header_name = v;
+                },
+                .too_long => return .{ .err = bad_request("A message 'name' is longer than 4096 bytes") },
+                .absent => {},
+            }
+            if (is_tool and header_name == null) {
+                var tcid_buf: [4096]u8 = undefined;
+                switch (get_string_field(msg_obj, "tool_call_id", &tcid_buf)) {
+                    .value => |id| header_name = buffers.tool_id_map.lookup(id, &name_buf),
+                    .too_long => return .{ .err = bad_request("A 'tool_call_id' is longer than 4096 bytes") },
+                    .absent => {},
+                }
             }
         }
-        const is_assistant: bool = std.mem.eql(u8, role, "assistant");
-        var emitted_assistant_block: bool = false;
 
+        // Prior reasoning (the template always renders it; --drop-history-thinking drops it).
         var has_reasoning: bool = false;
-        if (is_assistant and keep_history_thinking) {
-            if (extract_string_field(msg_obj, "reasoning_content", scratch)) |rc| {
-                if (rc.len > 0) {
-                    has_reasoning = true;
-                    emitted_assistant_block = true;
-                    append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
-                    if (resolved_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
-                    append_encoded_segment(tokenizer, "<|content_thinking|>", true, buffers, &out_len, &overflow);
-                    append_encoded_segment(tokenizer, rc, false, buffers, &out_len, &overflow);
-                    append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
+        if (is_assistant and !drop_history_thinking) {
+            if (extract_raw_field(msg_obj, "reasoning_content")) |rc_raw| {
+                if (rc_raw.len > 0 and rc_raw[0] == '"') {
+                    var rp: usize = 0;
+                    const rc = tokenizer_mod.parse_json_string(rc_raw, &rp, scratch) orelse return .{ .err = bad_request("Malformed 'reasoning_content' string") };
+                    if (rc.len > 0) {
+                        has_reasoning = true;
+                        append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
+                        if (header_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
+                        append_encoded_segment(tokenizer, "<|content_thinking|>", true, buffers, &out_len, &overflow);
+                        append_encoded_segment(tokenizer, rc, false, buffers, &out_len, &overflow);
+                        append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
+                    }
                 }
             }
         }
@@ -1671,200 +1795,178 @@ fn encode_chat_template_zero_alloc(
         const tc_raw_opt = if (is_assistant) extract_raw_field(msg_obj, "tool_calls") else null;
         const has_tool_calls: bool = (tc_raw_opt != null and json_array_has_items(tc_raw_opt.?));
 
-        // Content (string or array of text parts)
+        // Content: a string, or an array of parts (strings, text parts, images).
         if (extract_raw_field(msg_obj, "content")) |c_raw| {
             if (c_raw.len > 0 and c_raw[0] == '"') {
                 var cp: usize = 0;
-                if (tokenizer_mod.parse_json_string(c_raw, &cp, scratch)) |cs| {
-                    if (cs.len > 0 or !(is_assistant and (has_tool_calls or has_reasoning))) {
-                        emitted_assistant_block = true;
-                        append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
-                        if (resolved_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
-                        append_encoded_segment(tokenizer, "<|content_text|>", true, buffers, &out_len, &overflow);
-                        append_encoded_segment(tokenizer, cs, false, buffers, &out_len, &overflow);
-                        append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
-                    }
+                const cs = tokenizer_mod.parse_json_string(c_raw, &cp, scratch) orelse return .{ .err = bad_request("Malformed message 'content' string") };
+                if (cs.len > 0 or !(is_assistant and (has_tool_calls or has_reasoning))) {
+                    emit_text_block(tokenizer, role_tok, header_name, cs, buffers, &out_len, &overflow);
                 }
             } else if (c_raw.len > 0 and c_raw[0] == '[') {
                 var ap: usize = 1;
-                var part_iter: u32 = 0;
-                while (ap < c_raw.len and part_iter < 1024 and !overflow) : (part_iter += 1) {
+                while (!overflow) {
                     tokenizer_mod.skip_ws(c_raw, &ap);
-                    if (ap >= c_raw.len or c_raw[ap] == ']') break;
-                    if (c_raw[ap] == '"') {
-                        if (tokenizer_mod.parse_json_string(c_raw, &ap, scratch)) |ps| {
-                            emitted_assistant_block = true;
-                            append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
-                            if (resolved_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|content_text|>", true, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, ps, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
+                    if (ap >= c_raw.len) return .{ .err = bad_request("Malformed message 'content' array") };
+                    if (c_raw[ap] == ']') break;
+                    const ps_start = ap;
+                    tokenizer_mod.skip_json_value(c_raw, &ap);
+                    if (ap == ps_start) return .{ .err = bad_request("Malformed message 'content' array") };
+                    const part = c_raw[ps_start..ap];
+                    tokenizer_mod.skip_ws(c_raw, &ap);
+                    if (ap < c_raw.len and c_raw[ap] == ',') ap += 1;
+
+                    if (part[0] == '"') {
+                        var pp: usize = 0;
+                        const ps = tokenizer_mod.parse_json_string(part, &pp, scratch) orelse return .{ .err = bad_request("Malformed content part string") };
+                        emit_text_block(tokenizer, role_tok, header_name, ps, buffers, &out_len, &overflow);
+                        continue;
+                    }
+                    if (part[0] != '{') {
+                        // The template renders a part without a `type` as an empty text block.
+                        emit_text_block(tokenizer, role_tok, header_name, "", buffers, &out_len, &overflow);
+                        continue;
+                    }
+                    var ptype_buf: [64]u8 = undefined;
+                    const ptype: ?[]const u8 = switch (get_string_field(part, "type", &ptype_buf)) {
+                        .value => |t| t,
+                        .absent => null,
+                        .too_long => "unsupported",
+                    };
+                    const is_text_part: bool = ptype == null or std.mem.eql(u8, ptype.?, "text") or std.mem.eql(u8, ptype.?, "input_text");
+                    const is_img_part: bool = ptype != null and (std.mem.eql(u8, ptype.?, "image_url") or
+                        std.mem.eql(u8, ptype.?, "input_image") or
+                        std.mem.eql(u8, ptype.?, "image"));
+                    const is_audio_part: bool = ptype != null and (std.mem.eql(u8, ptype.?, "audio") or
+                        std.mem.eql(u8, ptype.?, "input_audio") or
+                        std.mem.eql(u8, ptype.?, "audio_url"));
+                    if (is_audio_part) return .{ .err = bad_request("Inkling 2 does not accept audio input") };
+                    if (is_img_part) {
+                        if (!config.vision_enabled) return .{ .err = bad_request("Vision tower is not loaded on this server") };
+                        if (!std.mem.eql(u8, role, "user") and !is_tool) {
+                            return .{ .err = bad_request("Image content is only supported for user and tool messages") };
                         }
-                    } else if (c_raw[ap] == '{') {
-                        const ps_start = ap;
-                        tokenizer_mod.skip_json_value(c_raw, &ap);
-                        const part_obj = c_raw[ps_start..ap];
-                        var ptype_buf: [64]u8 = undefined;
-                        const ptype = extract_string_field(part_obj, "type", &ptype_buf) orelse "";
-                        const is_img_part: bool = std.mem.eql(u8, ptype, "image_url") or
-                            std.mem.eql(u8, ptype, "input_image") or
-                            std.mem.eql(u8, ptype, "image");
-                        if (is_img_part) {
-                            if (!config.vision_enabled) {
-                                img_error = "Vision tower is not loaded on this server";
-                                return .{ .img_error = img_error };
+                        const max_imgs: usize = @min(@as(usize, config.max_images), decoded_imgs.len);
+                        if (decoded_count.* >= max_imgs) return .{ .err = bad_request("Request exceeds maximum number of images") };
+                        var uri_slice: ?[]const u8 = null;
+                        var b64_slice: ?[]const u8 = null;
+                        if (extract_raw_field(part, "image_url")) |iu_raw| {
+                            if (iu_raw.len > 0 and iu_raw[0] == '{') {
+                                uri_slice = extract_string_field(iu_raw, "url", scratch);
+                            } else if (iu_raw.len > 0 and iu_raw[0] == '"') {
+                                var iup: usize = 0;
+                                uri_slice = tokenizer_mod.parse_json_string(iu_raw, &iup, scratch);
                             }
-                            if (!std.mem.eql(u8, role, "user") and !std.mem.eql(u8, role, "tool")) {
-                                img_error = "Image content is only supported for user and tool messages";
-                                return .{ .img_error = img_error };
-                            }
-                            const max_imgs: usize = @min(@as(usize, config.max_images), decoded_imgs.len);
-                            if (decoded_count.* >= max_imgs) {
-                                img_error = "Request exceeds maximum number of images";
-                                return .{ .img_error = img_error };
-                            }
-                            var uri_slice: ?[]const u8 = null;
-                            var b64_slice: ?[]const u8 = null;
-                            if (extract_raw_field(part_obj, "image_url")) |iu_raw| {
-                                if (iu_raw.len > 0 and iu_raw[0] == '{') {
-                                    uri_slice = extract_string_field(iu_raw, "url", scratch);
-                                } else if (iu_raw.len > 0 and iu_raw[0] == '"') {
-                                    var iup: usize = 0;
-                                    uri_slice = tokenizer_mod.parse_json_string(iu_raw, &iup, scratch);
-                                }
-                            }
-                            if (uri_slice == null) uri_slice = extract_string_field(part_obj, "image", scratch);
-                            if (uri_slice == null) uri_slice = extract_string_field(part_obj, "url", scratch);
-                            if (uri_slice == null) {
-                                if (extract_raw_field(part_obj, "source")) |src_obj| {
-                                    if (src_obj.len > 0 and src_obj[0] == '{') {
-                                        var sk_buf: [32]u8 = undefined;
-                                        const sk = extract_string_field(src_obj, "type", &sk_buf) orelse "";
-                                        if (std.mem.eql(u8, sk, "base64")) {
-                                            b64_slice = extract_string_field(src_obj, "data", scratch);
-                                        } else if (std.mem.eql(u8, sk, "url")) {
-                                            uri_slice = extract_string_field(src_obj, "url", scratch);
-                                        }
+                        }
+                        if (uri_slice == null) uri_slice = extract_string_field(part, "image", scratch);
+                        if (uri_slice == null) uri_slice = extract_string_field(part, "url", scratch);
+                        if (uri_slice == null) {
+                            if (extract_raw_field(part, "source")) |src_obj| {
+                                if (src_obj.len > 0 and src_obj[0] == '{') {
+                                    var sk_buf: [32]u8 = undefined;
+                                    const sk = extract_string_field(src_obj, "type", &sk_buf) orelse "";
+                                    if (std.mem.eql(u8, sk, "base64")) {
+                                        b64_slice = extract_string_field(src_obj, "data", scratch);
+                                    } else if (std.mem.eql(u8, sk, "url")) {
+                                        uri_slice = extract_string_field(src_obj, "url", scratch);
                                     }
                                 }
                             }
-                            if (uri_slice == null and b64_slice == null) {
-                                img_error = "Image part requires a base64 data: URI (image_url.url) or base64 source.data";
-                                return .{ .img_error = img_error };
-                            }
-                            const slot_idx: usize = decoded_count.*;
-                            const max_tok_i32: i32 = @intCast(config.image_max_tokens);
-                            const dec_rc: i32 = if (uri_slice) |u|
-                                cuda.squid_image_decode_data_uri(u.ptr, u.len, max_tok_i32, &decoded_imgs[slot_idx])
-                            else
-                                cuda.squid_image_decode_base64(b64_slice.?.ptr, b64_slice.?.len, max_tok_i32, &decoded_imgs[slot_idx]);
-                            if (dec_rc != 0 or decoded_imgs[slot_idx].rgb == null or decoded_imgs[slot_idx].tokens <= 0) {
-                                img_error = if (dec_rc == -7)
-                                    "Only base64 data: URIs (data:image/...;base64,...) are supported"
-                                else if (dec_rc == -5)
-                                    "WebP decoding not enabled in this build (use PNG/JPEG/GIF/BMP or build with -Dwebp=true)"
-                                else
-                                    "Failed to decode image payload";
-                                return .{ .img_error = img_error };
-                            }
-                            const n_img_toks: usize = @intCast(decoded_imgs[slot_idx].tokens);
-                            decoded_count.* = slot_idx + 1;
-
-                            emitted_assistant_block = true;
-                            append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
-                            if (resolved_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|content_image|>", true, buffers, &out_len, &overflow);
-                            if (out_len + n_img_toks >= buffers.prompt_tokens.len) {
-                                overflow = true;
-                            } else {
-                                decoded_pos[slot_idx] = @intCast(out_len);
-                                const img_hash: u64 = decoded_imgs[slot_idx].hash;
-                                var ki: usize = 0;
-                                while (ki < n_img_toks) : (ki += 1) {
-                                    buffers.prompt_tokens[out_len + ki] = cuda.squid_image_token_id(img_hash, @intCast(ki));
-                                }
-                                out_len += n_img_toks;
-                            }
-                            append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
-                        } else if (extract_string_field(part_obj, "text", scratch)) |ts| {
-                            emitted_assistant_block = true;
-                            append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
-                            if (resolved_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|content_text|>", true, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, ts, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
                         }
-                    } else {
-                        tokenizer_mod.skip_json_value(c_raw, &ap);
+                        if (uri_slice == null and b64_slice == null) {
+                            return .{ .err = bad_request("Image part requires a base64 data: URI (image_url.url) or base64 source.data") };
+                        }
+                        const slot_idx: usize = decoded_count.*;
+                        const max_tok_i32: i32 = @intCast(config.image_max_tokens);
+                        const dec_rc: i32 = if (uri_slice) |u|
+                            cuda.squid_image_decode_data_uri(u.ptr, u.len, max_tok_i32, &decoded_imgs[slot_idx])
+                        else
+                            cuda.squid_image_decode_base64(b64_slice.?.ptr, b64_slice.?.len, max_tok_i32, &decoded_imgs[slot_idx]);
+                        if (dec_rc != 0 or decoded_imgs[slot_idx].rgb == null or decoded_imgs[slot_idx].tokens <= 0) {
+                            return .{ .err = bad_request(if (dec_rc == -7)
+                                "Only base64 data: URIs (data:image/...;base64,...) are supported"
+                            else if (dec_rc == -5)
+                                "WebP decoding not enabled in this build (use PNG/JPEG/GIF/BMP or build with -Dwebp=true)"
+                            else
+                                "Failed to decode image payload") };
+                        }
+                        const n_img_toks: usize = @intCast(decoded_imgs[slot_idx].tokens);
+                        decoded_count.* = slot_idx + 1;
+
+                        append_encoded_segment(tokenizer, role_tok, true, buffers, &out_len, &overflow);
+                        if (header_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, &out_len, &overflow);
+                        append_encoded_segment(tokenizer, "<|content_image|>", true, buffers, &out_len, &overflow);
+                        if (out_len + n_img_toks >= buffers.prompt_tokens.len) {
+                            overflow = true;
+                        } else {
+                            decoded_pos[slot_idx] = @intCast(out_len);
+                            const img_hash: u64 = decoded_imgs[slot_idx].hash;
+                            var ki: usize = 0;
+                            while (ki < n_img_toks) : (ki += 1) {
+                                buffers.prompt_tokens[out_len + ki] = cuda.squid_image_token_id(img_hash, @intCast(ki));
+                            }
+                            out_len += n_img_toks;
+                        }
+                        append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
+                        continue;
                     }
-                    tokenizer_mod.skip_ws(c_raw, &ap);
-                    if (ap < c_raw.len and c_raw[ap] == ',') ap += 1;
+                    // Text parts (and, leniently, unknown part types that carry text; the template raises).
+                    const text: []const u8 = switch (get_string_field(part, "text", scratch)) {
+                        .value => |t| t,
+                        .absent => "",
+                        .too_long => return .{ .err = bad_request("Malformed content part 'text'") },
+                    };
+                    if (is_text_part or text.len > 0) {
+                        emit_text_block(tokenizer, role_tok, header_name, text, buffers, &out_len, &overflow);
+                    }
                 }
             }
         }
 
-        // Render prior assistant tool_calls in Inkling's native tool_invoke format
+        // Prior tool calls in Inkling's native format, one block each.
         if (has_tool_calls) {
             const tc_arr = tc_raw_opt.?;
             var tcp: usize = 1;
-            var tc_iter: u32 = 0;
-            while (tcp < tc_arr.len and tc_iter < 256 and !overflow) : (tc_iter += 1) {
+            while (!overflow) {
                 tokenizer_mod.skip_ws(tc_arr, &tcp);
-                if (tcp >= tc_arr.len or tc_arr[tcp] == ']') break;
+                if (tcp >= tc_arr.len) return .{ .err = bad_request("Malformed 'tool_calls' array") };
+                if (tc_arr[tcp] == ']') break;
                 const tc_start = tcp;
                 tokenizer_mod.skip_json_value(tc_arr, &tcp);
+                if (tcp == tc_start) return .{ .err = bad_request("Malformed 'tool_calls' array") };
                 const tc_obj = tc_arr[tc_start..tcp];
-                if (extract_raw_field(tc_obj, "function")) |fn_obj| {
-                    var fname_buf: [256]u8 = undefined;
-                    if (extract_raw_field(fn_obj, "name")) |fname_raw| {
-                        var fnp: usize = 0;
-                        if (tokenizer_mod.parse_json_string(fname_raw, &fnp, &fname_buf)) |fname| {
-                            if (extract_raw_field(tc_obj, "id")) |id_raw| {
-                                var id_buf: [128]u8 = undefined;
-                                var idp: usize = 0;
-                                if (tokenizer_mod.parse_json_string(id_raw, &idp, &id_buf)) |id_val| {
-                                    buffers.tool_id_map.insert(id_val, id_raw, fname_raw);
-                                }
-                            }
-                            emitted_assistant_block = true;
-                            append_encoded_segment(tokenizer, "<|message_model|>", true, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, fname, false, buffers, &out_len, &overflow);
-                            append_encoded_segment(tokenizer, "<|content_invoke_tool_json|>", true, buffers, &out_len, &overflow);
-                            var tw = tiger.ByteWriter.init(buffers.render_buf);
-                            var tok_ok: bool = tw.try_append_slice("{\"name\":");
-                            tok_ok = tok_ok and tw.try_append_json_escaped(fname);
-                            tok_ok = tok_ok and tw.try_append_slice(",\"args\":");
-                            if (extract_raw_field(fn_obj, "arguments")) |args_raw| {
-                                if (args_raw.len > 0 and args_raw[0] == '"') {
-                                    var ap2: usize = 0;
-                                    if (tokenizer_mod.parse_json_string(args_raw, &ap2, scratch)) |args_str| {
-                                        const trimmed = trim_ascii_ws(args_str);
-                                        tok_ok = tok_ok and tw.try_append_slice(if (trimmed.len > 0) trimmed else "{}");
-                                    } else {
-                                        tok_ok = tok_ok and tw.try_append_slice("{}");
-                                    }
-                                } else {
-                                    tok_ok = tok_ok and tw.try_append_slice(args_raw);
-                                }
-                            } else {
-                                tok_ok = tok_ok and tw.try_append_slice("{}");
-                            }
-                            tok_ok = tok_ok and tw.try_append_byte('}');
-                            if (!tok_ok) {
-                                overflow = true;
-                            } else {
-                                append_encoded_segment(tokenizer, tw.slice(), false, buffers, &out_len, &overflow);
-                            }
-                            append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
-                        }
-                    }
-                }
                 tokenizer_mod.skip_ws(tc_arr, &tcp);
                 if (tcp < tc_arr.len and tc_arr[tcp] == ',') tcp += 1;
+
+                const fn_obj = extract_raw_field(tc_obj, "function") orelse return .{ .err = bad_request("A tool call has no 'function'") };
+                var fname_buf: [4096]u8 = undefined;
+                const fname: []const u8 = switch (get_string_field(fn_obj, "name", &fname_buf)) {
+                    .value => |v| v,
+                    .absent => return .{ .err = bad_request("Tool call function name must be a string") },
+                    .too_long => return .{ .err = bad_request("A tool call function name is longer than 4096 bytes") },
+                };
+                var id_buf: [4096]u8 = undefined;
+                switch (get_string_field(tc_obj, "id", &id_buf)) {
+                    .value => |id_val| {
+                        if (!buffers.tool_id_map.insert(id_val, extract_raw_field(tc_obj, "id").?, extract_raw_field(fn_obj, "name").?)) {
+                            return .{ .err = bad_request("Too many tool calls in one request") };
+                        }
+                    },
+                    .too_long => return .{ .err = bad_request("A tool call 'id' is longer than 4096 bytes") },
+                    .absent => {},
+                }
+                append_encoded_segment(tokenizer, "<|message_model|>", true, buffers, &out_len, &overflow);
+                append_encoded_segment(tokenizer, fname, false, buffers, &out_len, &overflow);
+                append_encoded_segment(tokenizer, "<|content_invoke_tool_json|>", true, buffers, &out_len, &overflow);
+                var tw = tiger.ByteWriter.init(buffers.render_buf);
+                if (render_tool_call_json(fname, fn_obj, scratch, ws, &tw)) |e| return .{ .err = e };
+                append_encoded_segment(tokenizer, tw.slice(), false, buffers, &out_len, &overflow);
+                append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, &out_len, &overflow);
             }
         }
 
-        if (is_assistant and emitted_assistant_block) {
+        // The template closes every assistant message, even one that rendered no block.
+        if (is_assistant) {
             append_encoded_segment(tokenizer, "<|content_model_end_sampling|>", true, buffers, &out_len, &overflow);
         }
         if (is_sys and !effort_emitted) {
@@ -1883,10 +1985,11 @@ fn encode_chat_template_zero_alloc(
 
     if (!effort_emitted and !overflow) {
         var ew = tiger.ByteWriter.init(&effort_render);
-        _ = tokenizer_mod.Tokenizer.try_emit_thinking_effort(&ew, effort);
+        if (!tokenizer_mod.Tokenizer.try_emit_thinking_effort(&ew, effort)) return .{ .err = too_large };
         append_encoded_segment(tokenizer, ew.slice(), true, buffers, &out_len, &overflow);
         system_prefix_tokens = @intCast(@min(out_len, std.math.maxInt(u32)));
     }
+    // squid extension (not in the template): enable_thinking=false pre-opens a text answer.
     if (!enable_thinking and !overflow) {
         append_encoded_segment(tokenizer, "<|message_model|><|content_text|>", true, buffers, &out_len, &overflow);
     }
@@ -1895,6 +1998,22 @@ fn encode_chat_template_zero_alloc(
         .system_prefix_tokens = system_prefix_tokens,
         .overflow = overflow,
     };
+}
+
+fn emit_text_block(
+    tokenizer: *const tokenizer_mod.Tokenizer,
+    role_tok: []const u8,
+    header_name: ?[]const u8,
+    text: []const u8,
+    buffers: *ServerBuffers,
+    out_len: *usize,
+    overflow: *bool,
+) void {
+    append_encoded_segment(tokenizer, role_tok, true, buffers, out_len, overflow);
+    if (header_name) |nm| append_encoded_segment(tokenizer, nm, false, buffers, out_len, overflow);
+    append_encoded_segment(tokenizer, "<|content_text|>", true, buffers, out_len, overflow);
+    append_encoded_segment(tokenizer, text, false, buffers, out_len, overflow);
+    append_encoded_segment(tokenizer, "<|end_message|>", true, buffers, out_len, overflow);
 }
 
 // --- Low-Level Socket, UTF-8 & Iterative JSON Field Helpers ---
@@ -2108,28 +2227,38 @@ fn parse_stop_field(data: []const u8, pos: *usize, stops: *StopList) void {
     }
 }
 
+/// Raw JSON slice of `target_key`'s value in `obj`, or null. Like a Python dict, a repeated key
+/// yields its last value. Keys longer than any key we look up are skipped, never mis-parsed.
 fn extract_raw_field(obj: []const u8, target_key: []const u8) ?[]const u8 {
     var pos: usize = 0;
     tokenizer_mod.skip_ws(obj, &pos);
     if (pos >= obj.len or obj[pos] != '{') return null;
     pos += 1;
     var kbuf: [128]u8 = undefined;
-    var iter: u32 = 0;
-    while (pos < obj.len and iter < 256) : (iter += 1) {
+    var found: ?[]const u8 = null;
+    while (pos < obj.len) {
         tokenizer_mod.skip_ws(obj, &pos);
-        if (pos >= obj.len or obj[pos] == '}') break;
-        const k = tokenizer_mod.parse_json_string(obj, &pos, &kbuf) orelse break;
+        if (pos >= obj.len or obj[pos] != '"') break;
+        const ks = pos;
+        const k_opt = tokenizer_mod.parse_json_string(obj, &pos, &kbuf);
+        if (k_opt == null) {
+            pos = ks;
+            tokenizer_mod.skip_json_value(obj, &pos);
+        }
         tokenizer_mod.skip_ws(obj, &pos);
         if (pos >= obj.len or obj[pos] != ':') break;
         pos += 1;
         tokenizer_mod.skip_ws(obj, &pos);
         const start = pos;
         tokenizer_mod.skip_json_value(obj, &pos);
-        if (std.mem.eql(u8, k, target_key)) return obj[start..pos];
+        if (pos == start) break;
+        if (k_opt) |k| {
+            if (std.mem.eql(u8, k, target_key)) found = obj[start..pos];
+        }
         tokenizer_mod.skip_ws(obj, &pos);
         if (pos < obj.len and obj[pos] == ',') pos += 1;
     }
-    return null;
+    return found;
 }
 
 fn extract_string_field(obj: []const u8, target_key: []const u8, out_buf: []u8) ?[]const u8 {

@@ -175,7 +175,9 @@ curl -s http://localhost:8000/health
 | `--temp` / `--top-p` / `--top-k` | `1.0` / `0.95` / `0` (`serve`), `0.0` (CLI) | GPU sampling & exact Leviathan/Chen rejection sampling defaults (overridable per-request) |
 | `--loopcd-omega` / `--loopcd-ref` | `0.0` / `1` | Opt-in LoopCD-Hidden ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)) strength $\omega \in [-1, 2]$ (try `0.1`–`0.2` for thinking) & ref pass `1` ($h_1$) or `2` ($h_2$); overridable per HTTP request |
 | `--max-tokens` | `128` (CLI), `16384` (HTTP fallback) | Max generated tokens per request |
-| `--keep-history-thinking` | off | Re-inject prior turns' `reasoning_content` (off by default to prevent multi-turn thinking copy loops) |
+| `--effort` | `none` (Makefile `serve`: `low`) | Thinking effort for requests that send no `reasoning_effort` (`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max` or `0`–`0.99`). Note: the official chat template uses `0.9` (high) when none is sent |
+| `--drop-history-thinking` | off | Drop prior turns' `reasoning_content` from the prompt. By default it is rendered, as the official chat template does for every assistant message. This used to be the default (opt back in with `--keep-history-thinking`, still accepted as a no-op) "to prevent multi-turn thinking copy loops"; it made squid's prompt differ from what the model was trained on (up to ~1,000 tokens on a 30-message agent turn) and broke prefix reuse of the turn just generated |
+| `--debug-endpoints` | off | Expose `POST /v1/debug/render` (same body as `/v1/chat/completions`; returns the exact prompt `tokens` and decoded `text`, without generating). For [`tools/template_parity.py`](tools/template_parity.py); keep it off in production |
 | `--prompt-lookup` | off | Opt-in hybrid O(1) prompt-lookup drafter for long verbatim RAG/code-copy bursts |
 | `--no-vision` | off (`serve`) | Disable native 23-layer BF16 Vision Tower (`model.visual.*`) to save ~609 MiB VRAM |
 | `--image-max-tokens` / `--max-images` | `256` / `16` | Max `40×40` visual tiles per image (aspect-preserving area-average downscale) & max images per request |
@@ -189,5 +191,6 @@ curl -s http://localhost:8000/health
 - **[`LITE.md`](LITE.md)** — High-level, 3Blue1Brown-style animated guide to LLM optimization and abliteration.
 - **[`LEARNINGS.md`](LEARNINGS.md)** — Consolidated technical reference: GPU kernels, KLD analysis, roofline audit, unexploited levers, and the `uv` abliteration pipeline.
 - **[`tools/kld_corpus.txt`](tools/kld_corpus.txt)** — Checked-in 7,784-token multi-domain KLD evaluation corpus.
+- **[`tools/template_parity.py`](tools/template_parity.py)** — Token-exact check of the server's chat encoder against the model's official `chat_template.jinja` (+ `tokenizer.json`): captured request bodies plus synthetic cases (tools, parallel calls, escaping, number spelling, reasoning history, every effort). The encoder matches the template token for token, except that text inside messages is never parsed as control tokens.
 - **[`ledger.jsonl`](ledger.jsonl)** — Machine-readable record of every benchmark, KLD sweep, and needle run.
 - **[`LICENSE`](LICENSE)** / **[`NOTICE`](NOTICE)** — Apache-2.0 license and complete open-source attributions.
