@@ -18,9 +18,9 @@ MODE           ?= fp8
 KV             ?= fp8
 CTX            ?= 262144
 # Thinking effort for requests that don't send reasoning_effort (the engine's own default is
-# "none" = thinking level 0). Clients that send one win. "low" is what OpenCode sends itself;
-# on agentic coding tasks "high" measured worse (2-3x the tool calls, more wandering, more
-# false "fixed" claims), so keep low unless a task needs deep single-shot reasoning.
+# "none" = thinking level 0). Clients that send one win. "low" is what OpenCode sends itself.
+# In a small agentic eval (two real bugs, Switchboard agents) high passed 2/10 runs against
+# 6/12 for none/low, with ~1.8x the tool calls: keep low for agent work.
 EFFORT         ?= low
 MTP            ?= 7
 SPEC_THRESHOLD ?= 0.80
